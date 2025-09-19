@@ -1,0 +1,18 @@
+{
+  "scripts": {
+    "build": "cd pdf-sorter && npm install && npm run build",
+    "build:pdf-sorter": "cd pdf-sorter && npm run build",
+    "start": "npm run build && node pdf-sorter/dist/index.js",
+    "sort": "python sort_labels_pdf_v4_fixed.py",
+    "node-version": "node -v",
+    "npm-version": "npm -v"
+  },
+  "dependencies": {
+    "framer-motion": "^12.23.15",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^4.6.82"
+  },
+  "devDependencies": {
+    "npm": "^8.19.2"
+  }
+}

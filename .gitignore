@@ -1,0 +1,54 @@
+# Node / tooling
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnp*
+.cache/
+
+# Build outputs
+dist/
+build/
+pdf-sorter/dist/
+pdf-sorter/build/
+
+# Electron packaging outputs
+*.asar
+*.blockmap
+*.dmg
+*.deb
+*.rpm
+*.AppImage
+*.zip
+*.7z
+*.tar
+*.tar.gz
+*.tgz
+*.pkg
+*.msi
+*.exe
+
+# Python build outputs
+__pycache__/
+*.py[cod]
+*.spec
+
+# Logs / OS junk
+*.log
+.DS_Store
+Thumbs.db
+
+# VS Code
+.vscode/
+
+# Local binaries
+electron/bin/
+pdf-sorter/electron/bin/
+node_modules
+*.exe
+dist/
+build/
+pdf-sorter/dist/
+pdf-sorter/build/
+pdf-sorter/node_modules/

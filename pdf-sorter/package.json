@@ -1,0 +1,65 @@
+{
+  "name": "pdf-sorter",
+  "version": "1.0.0",
+  "main": "electron/main.cjs",
+  "productName": "Cut & Stack Sorter",
+  "appId": "com.khanh.cut-stack-sorter",
+  "scripts": {
+    "build": "vite build",
+    "package": "npm run build && electron-builder",
+    "package:skip-build": "electron-builder"
+  },
+  "build": {
+    "files": [
+      "electron/**",
+      "dist/**",
+      "node_modules/**",
+      "package.json",
+      "!build{,/**/*}",
+      "!.git{,/**/*}",
+      "!.github{,/**/*}"
+    ],
+    "extraResources": [
+      {
+        "from": "electron/bin/",
+        "to": "bin",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Cut & Stack Sorter",
+      "installerSidebar": false,
+      "artifactName": "Cut & Stack Sorter Setup ${version}.exe"
+    }
+  },
+  "type": "module",
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.1.13",
+    "@vitejs/plugin-react": "^5.0.3",
+    "autoprefixer": "^10.4.21",
+    "electron-builder": "^26.0.12",
+    "electron": "^38.1.2",
+    "postcss": "^8.5.6",
+    "tailwindcss": "^4.1.13",
+    "vite": "^7.1.6"
+  },
+  "dependencies": {
+    "framer-motion": "^12.23.15",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^3.11.174",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "sonner": "^2.0.7"
+  }
+}
