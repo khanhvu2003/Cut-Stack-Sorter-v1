@@ -11,7 +11,7 @@ export function findTikTokQtyHighlights(doc){
     const modeX = [...xCounts.entries()].sort((a,b)=>b[1]-a[1])[0][0]
     const band = 12
     const nums = items.filter(it=> isNumber(it.str) && Math.abs(it.x - modeX) <= band )
-    for (const n of nums){ const val = parseInt(n.str,10); if (val>1){ (byPage[i] ||= []).push({ pageIndex:i, x:n.x, y:n.y, size: Math.max(10, n.h), value: val }) } }
+  for (const n of nums){ const val = parseInt(n.str,10); if (val>1){ (byPage[i] ||= []).push({ pageIndex:i, x:n.x, y:n.y, size: Math.max(10, n.h || 0), value: val }) } }
   }
   return byPage
 }
@@ -33,7 +33,7 @@ export function findShopeeQtyHighlights(doc){
       const val = m? parseInt((m[1]||m[2]),10) : 0
       if (val>1){
         const cand = [...L].reverse().find(t=> isNumber(t.str) && parseInt(t.str,10)===val )
-        if (cand){ (byPage[i] ||= []).push({ pageIndex:i, x:cand.x, y:cand.y, size: Math.max(10,cand.h), value: val }) }
+  if (cand){ (byPage[i] ||= []).push({ pageIndex:i, x:cand.x, y:cand.y, size: Math.max(10,cand.h || 0), value: val }) }
       }
     }
   }

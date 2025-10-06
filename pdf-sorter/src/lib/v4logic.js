@@ -55,6 +55,16 @@ function tiktokExtractPanels(txt=''){
   return panels
 }
 
+// Heuristic: trang TikTok có thể là “tiếp diễn” nếu có SKU/Qty nhưng thiếu Order ID
+function looksLikeTikTokContinuation(txt=''){
+  const s = String(txt||'')
+  if (!/Order\s*ID\s*:/i.test(s)) {
+    if (/Seller\s*SKU/i.test(s)) return true
+    if (/\bQty\b/i.test(s) && /Qty\s*Total/i.test(s)) return true
+  }
+  return false
+}
+
 // Shopee: đơn giản lấy order id, tổng SL, dòng mô tả đầu
 function shopeeExtractOrder(txt=''){
   txt = String(txt || '')
@@ -65,6 +75,15 @@ function shopeeExtractOrder(txt=''){
   const lines = []
   for (const m of txt.matchAll(/\d+\.\s*([\s\S]*?)\s*SL\s*:\s*\d+/ig)) lines.push(normText(m[1]||''))
   return { order_id, total_items, lines }
+}
+
+// Heuristic: trang Shopee “tiếp diễn” nếu thiếu mã đơn nhưng có thông tin SL
+function looksLikeShopeeContinuation(txt=''){
+  const s = String(txt||'')
+  if (!/M[ãa]\s*[đd]ơn\s*h[àa]ng\s*:/i.test(s)) {
+    if (/\bSL\s*[:：]?\s*\d+/i.test(s)) return true
+  }
+  return false
 }
 
 // family/variant: token left-most chữ+số
@@ -101,48 +120,72 @@ export function sortV4(input, platform='tiktok'){
 
   if (!platform || typeof platform !== 'string') throw new Error('sortV4: platform is invalid or missing')
 
-  const groups = new Map()
-  const groupMeta = new Map()
-  const famCnt = new Map()
-  const varCnt = new Map()
-  const bump = (m,k)=> m.set(k, (m.get(k)||0)+1)
+  // Group theo ĐƠN: tích lũy meta theo nhóm và cho phép "tiếp diễn" khi thiếu mã đơn
+  const groups = new Map()     // gid -> page indices[]
+  const groupRows = new Map()  // gid -> array of { is_mixed, key_sku }
+  let lastGid = null
+
+  const pushToGroup = (gid, pageIndex, row) => {
+    if (!groups.has(gid)) { groups.set(gid, []); groupRows.set(gid, []) }
+    groups.get(gid).push(pageIndex)
+    groupRows.get(gid).push(row)
+    lastGid = gid
+  }
 
   for (let i=0;i<pages.length;i++){
     const txt = String(pages[i].text || '')
-    let group_id = `page_${i}`, is_mixed = 0, key_sku = ''
+    let gid = null, is_mixed = 0, key_sku = ''
     if (platform === 'tiktok'){
       const panels = tiktokExtractPanels(txt)
       if (panels.length){
-        group_id = panels[0].order_id || group_id
+        gid = panels[0].order_id || `page_${i}`
         is_mixed = panels.some(p => (p.qty_total||0) > 1) ? 1 : 0
         key_sku = (panels[0].seller_skus && panels[0].seller_skus.length) ? panels[0].seller_skus[0][0] : ''
       } else {
-        // keep defaults
+        if (lastGid && looksLikeTikTokContinuation(txt)) gid = lastGid
       }
     } else { // shopee
       const info = shopeeExtractOrder(txt)
-      group_id = info.order_id || group_id
-      is_mixed = (info.total_items || 0) > 2 ? 1 : 0
-      key_sku = (info.lines && info.lines.length) ? info.lines[0] : ''
+      if (info.order_id){
+        gid = info.order_id
+        is_mixed = (info.total_items || 0) > 2 ? 1 : 0
+        key_sku = (info.lines && info.lines.length) ? info.lines[0] : ''
+      } else {
+        if (lastGid && looksLikeShopeeContinuation(txt)) gid = lastGid
+      }
     }
+    if (!gid) gid = `page_${i}`
+    pushToGroup(gid, i, { is_mixed, key_sku })
+  }
 
-    if (!groups.has(group_id)) groups.set(group_id, [])
-    groups.get(group_id).push(i)
+  // Tính meta theo NHÓM: OR is_mixed, lấy SKU đầu tiên không rỗng
+  const groupMeta = new Map()
+  for (const [gid, rows] of groupRows.entries()){
+    const isMixedGroup = rows.some(r => r.is_mixed) ? 1 : 0
+    const firstSku = (rows.find(r => r.key_sku && r.key_sku.trim()) || {}).key_sku || ''
+    const { fam_key, var_key, fam_raw, var_raw } = splitFamilyVariantLeftmost(firstSku || '')
+    groupMeta.set(gid, { is_mixed: isMixedGroup, fam_key, var_key, fam_raw, var_raw })
+  }
 
-    const { fam_raw, var_raw, fam_key, var_key } = splitFamilyVariantLeftmost(key_sku || '')
-    groupMeta.set(group_id, { is_mixed, fam_key, var_key, fam_raw, var_raw })
-    if (is_mixed === 0){
-      bump(famCnt, fam_key)
-      bump(varCnt, `${fam_key}|||${var_key}`)
+  // Đếm family/variant THEO NHÓM cho các nhóm non-mixed
+  const famCnt = new Map()
+  const varCnt = new Map()
+  for (const [, meta] of groupMeta.entries()){
+    if ((meta.is_mixed||0) === 0){
+      const fk = meta.fam_key || ''
+      const vk = meta.var_key || ''
+      famCnt.set(fk, (famCnt.get(fk)||0)+1)
+      varCnt.set(`${fk}|||${vk}`, (varCnt.get(`${fk}|||${vk}`)||0)+1)
     }
   }
 
+  // Sắp xếp nhóm: SINGLE trước MIXED; trong SINGLE, ưu tiên family/variant phổ biến hơn
   const ids = Array.from(groups.keys())
   ids.sort((a,b)=>{
     const A = groupMeta.get(a) || {}
     const B = groupMeta.get(b) || {}
-    const KA = [ (A.is_mixed||0), -(famCnt.get(A.fam_key)||0), (A.fam_key||''), -(varCnt.get(`${A.fam_key}|||${A.var_key}`)||0), (A.var_key||'') ]
-    const KB = [ (B.is_mixed||0), -(famCnt.get(B.fam_key)||0), (B.fam_key||''), -(varCnt.get(`${B.fam_key}|||${B.var_key}`)||0), (B.var_key||'') ]
+    const KA = [ (A.is_mixed||0), -(famCnt.get(A.fam_key||'')||0), (A.fam_key||''), -(varCnt.get(`${A.fam_key||''}|||${A.var_key||''}`)||0), (A.var_key||'') ]
+    const KB = [ (B.is_mixed||0), -(famCnt.get(B.fam_key||'')||0), (B.fam_key||''), -(varCnt.get(`${B.fam_key||''}|||${B.var_key||''}`)||0), (B.var_key||'') ]
     for (let i=0;i<KA.length;i++){
       if (KA[i] < KB[i]) return -1
       if (KA[i] > KB[i]) return 1
@@ -150,6 +193,7 @@ export function sortV4(input, platform='tiktok'){
     return 0
   })
 
+  // Trả về thứ tự trang theo thứ tự nhóm đã sort
   const order = []
   for (const id of ids) order.push(...(groups.get(id)||[]))
   return order

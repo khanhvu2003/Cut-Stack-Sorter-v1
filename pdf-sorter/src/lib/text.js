@@ -46,7 +46,8 @@ export async function readDoc(uint8) {
         const tr = it.transform || []
         const x = (tr[4] != null) ? tr[4] : 0
         const y = (tr[5] != null) ? tr[5] : 0
-        return { str: normUnicode(it.str || ''), x, y, raw: it }
+        const h = (typeof tr[3] === 'number' && isFinite(tr[3])) ? Math.abs(tr[3]) : (it.height || it.fontSize || 12)
+        return { str: normUnicode(it.str || ''), x, y, h, raw: it }
       })
 
       // sort by visual position: y desc (top->down), x asc (left->right)
