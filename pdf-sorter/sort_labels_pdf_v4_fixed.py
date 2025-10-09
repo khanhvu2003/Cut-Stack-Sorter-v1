@@ -116,7 +116,7 @@ def split_family_variant_leftmost(sku_text: str):
     return fam_raw, var_raw, fam_key, var_key
 
 # ------------- Sorting engine (V3) -------------
-def sort_pdf_v3_collect_indices(pdf_path: str, platform: str) -> Tuple[List[int], PdfReader]:
+def sort_pdf_v3_collect_indices(pdf_path: str, platform: str) -> Tuple[List[int], PdfReader, List[Tuple[List[int], bool]]]:
     pages_text, reader = extract_pages_text(pdf_path)
 
     groups = defaultdict(list)
@@ -169,11 +169,25 @@ def sort_pdf_v3_collect_indices(pdf_path: str, platform: str) -> Tuple[List[int]
 
     sorted_gids = sorted(groups.keys(), key=sort_key)
 
-    sorted_page_indices: List[int] = []
+    # Partition singles vs combos (combos = multi-page OR mixed)
+    singles: List[Tuple[List[int], bool]] = []
+    combos: List[Tuple[List[int], bool]] = []
     for gid in sorted_gids:
-        sorted_page_indices.extend(groups[gid])
+        grp = groups[gid]
+        meta = group_meta[gid]
+        is_combo = (len(grp) > 1) or bool(meta["is_mixed"])  # treat multi-page or mixed as combo
+        if is_combo:
+            combos.append((list(grp), True))
+        else:
+            singles.append((list(grp), False))
 
-    return sorted_page_indices, reader
+    ordered_groups: List[Tuple[List[int], bool]] = singles + combos  # push combos to bottom globally
+
+    sorted_page_indices: List[int] = []
+    for grp, _is_combo in ordered_groups:
+        sorted_page_indices.extend(grp)
+
+    return sorted_page_indices, reader, ordered_groups
 
 # ------------- Imposition (cut & stack) -------------
 def impose_cut_and_stack(order_indices: List[int], n_per_sheet: int, cut_plan: List[int], tail_mode: str = "loose") -> List[Optional[int]]:
@@ -211,6 +225,91 @@ def impose_cut_and_stack(order_indices: List[int], n_per_sheet: int, cut_plan: L
 
     return out
 
+
+# ------------- Imposition with COMBO column locking -------------
+def impose_cut_and_stack_combo_locked(sorted_groups: List[Tuple[List[int], bool]], n_per_sheet: int, cut_plan: List[int], tail_mode: str = "loose") -> List[Optional[int]]:
+    """
+    Column-locking pack:
+    - Each batch uses k sheets -> k rows per column, N columns.
+    - Place entire group (multi-page order) into a single column p if it fits (size <= remaining rows of that column).
+      If it doesn't fit any column in the current batch, flush current batch and place the group in the next batch.
+    - Singles can fill remaining cells, but never split a group across columns or batches.
+
+    Output is the final printing order array (with None for pads if tail_mode='pad').
+    """
+    out: List[Optional[int]] = []
+    gpos = 0  # index in sorted_groups (each entry: (pages, is_combo))
+
+    for k in cut_plan:
+        # Batch matrix: columns 0..N-1, rows 0..k-1
+        cols: List[List[Optional[int]]] = [[None for _ in range(k)] for _ in range(n_per_sheet)]
+        filled = [0] * n_per_sheet  # rows used per column
+
+        # Fill current batch with as many groups as possible; place singles first then combos
+        # We won't mutate global order except partitioning per batch to keep combos after singles.
+        # Collect a window of groups that potentially fit into this batch until capacity roughly met.
+        start_pos = gpos
+        window: List[Tuple[List[int], bool]] = []
+        cap_cells = n_per_sheet * k
+        used_cells = 0
+        while start_pos < len(sorted_groups) and used_cells < cap_cells:
+            grp, is_combo = sorted_groups[start_pos]
+            sz = len(grp)
+            window.append((grp, is_combo))
+            used_cells += sz
+            start_pos += 1
+        # Partition window: singles first, then combos
+        window_singles = [(grp, is_combo) for (grp, is_combo) in window if not is_combo]
+        window_combos  = [(grp, is_combo) for (grp, is_combo) in window if is_combo]
+        window_ordered = window_singles + window_combos
+
+        placed = 0
+        for grp, is_combo in window_ordered:
+            gsize = len(grp)
+            # try find a column that can fit entire group
+            best_p = -1
+            best_room = -1
+            for p in range(n_per_sheet):
+                room = k - filled[p]
+                if gsize <= room and room > best_room:
+                    best_room = room
+                    best_p = p
+            if best_p == -1:
+                # stop filling this batch; carry remaining to next batch
+                break
+            # place grp into column best_p, from row filled[best_p]
+            start_row = filled[best_p]
+            for off, page_idx in enumerate(grp):
+                cols[best_p][start_row + off] = page_idx
+            filled[best_p] += gsize
+            gpos += 1
+            placed += gsize
+            if all(f == k for f in filled):
+                break
+
+        # Build I (printing order) for this batch by mapping T[p*k + s] -> I[s*N + p]
+        # We can directly compute I from cols
+        batch_I: List[Optional[int]] = [None] * (n_per_sheet * k)
+        for p in range(n_per_sheet):
+            for s in range(k):
+                val = cols[p][s]
+                if val is None and tail_mode != 'pad':
+                    continue
+                dst_idx = s * n_per_sheet + p
+                batch_I[dst_idx] = val
+        # If tail_mode is loose, trim trailing None
+        if tail_mode != 'pad':
+            # remove None entries (keep order)
+            batch_I = [x for x in batch_I if x is not None]
+        out.extend(batch_I)
+
+    # Remaining groups after last cut plan entry: append as-is (no imposition)
+    while gpos < len(sorted_groups):
+        out.extend(sorted_groups[gpos])
+        gpos += 1
+
+    return out
+
 # ------------- Write PDF from indices -------------
 def write_pdf_by_indices(reader: PdfReader, indices: List[Optional[int]], out_path: str):
     writer = PdfWriter()
@@ -232,10 +331,11 @@ def sort_pdf_v3_with_imposition(pdf_path: str, platform: str, out_path: str,
                                 impose_n_per_sheet: Optional[int] = None,
                                 cut_plan: Optional[List[int]] = None,
                                 tail_mode: str = "loose") -> str:
-    sorted_indices, reader = sort_pdf_v3_collect_indices(pdf_path, platform)
+    sorted_indices, reader, sorted_groups = sort_pdf_v3_collect_indices(pdf_path, platform)
 
     if impose_n_per_sheet and cut_plan:
-        final_indices = impose_cut_and_stack(sorted_indices, impose_n_per_sheet, cut_plan, tail_mode)
+        # Use combo-locking imposition to keep multi-page groups in the same stack
+        final_indices = impose_cut_and_stack_combo_locked(sorted_groups, impose_n_per_sheet, cut_plan, tail_mode)
     else:
         final_indices = list(sorted_indices)
 
