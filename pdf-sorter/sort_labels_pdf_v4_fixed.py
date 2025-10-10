@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
+Cut & Stack Sorter v2.0.0
 sort_labels_pdf_v4.py (fixed)
 ---------------------------------
 V3 + CUT-AND-STACK IMPOSITION (4-up / 6-up, cắt theo nhiều đợt)
++ ADVANCED COLOR MATCHING for Shopee (BLACK vs BLACKBERRY, BLUE vs BLUEBERRY)
 
 Chức năng V3 (giữ nguyên):
 - SINGLE trước, MIXED sau.
@@ -35,6 +37,14 @@ import re
 from collections import defaultdict
 from typing import List, Tuple, Optional
 from PyPDF2 import PdfReader, PdfWriter
+
+# Import Shopee color matcher for enhanced grouping
+try:
+    from shopee_color_matcher import get_shopee_product_signature
+    SHOPEE_COLOR_MATCHER_AVAILABLE = True
+except ImportError:
+    SHOPEE_COLOR_MATCHER_AVAILABLE = False
+    print("[WARNING] shopee_color_matcher.py not found. Using basic color matching for Shopee.")
 
 # ---------------- Util ----------------
 def norm_text(s: str) -> str:
@@ -144,7 +154,17 @@ def sort_pdf_v3_collect_indices(pdf_path: str, platform: str) -> Tuple[List[int]
 
         groups[group_id].append(idx)
 
-        fam_raw, var_raw, fam_key, var_key = split_family_variant_leftmost(key_sku or "")
+        # Use advanced color matching for Shopee, standard extraction for TikTok
+        if platform == "shopee" and SHOPEE_COLOR_MATCHER_AVAILABLE:
+            product_codes, color = get_shopee_product_signature(key_sku or "")
+            fam_key = product_codes if product_codes else "UNKNOWN"
+            var_key = color if color else "UNKNOWN"
+            fam_raw = fam_key
+            var_raw = var_key
+            # Skip debug print to avoid encoding issues
+        else:
+            fam_raw, var_raw, fam_key, var_key = split_family_variant_leftmost(key_sku or "")
+        
         group_meta[group_id] = {
             "is_mixed": is_mixed,
             "fam_key": fam_key,
@@ -156,32 +176,32 @@ def sort_pdf_v3_collect_indices(pdf_path: str, platform: str) -> Tuple[List[int]
             family_counts[fam_key] += 1
             variant_counts[(fam_key, var_key)] += 1
 
-    # sort key phải NẰM TRONG hàm này để truy cập biến ở trên
+    # Sort key: 
+    # 1. Family phổ biến nhất lên đầu (negative count = descending)
+    # 2. Trong cùng family: single (1 trang) trước, combo (nhiều trang) sau
+    # 3. Variant phổ biến hơn trước
+    # 4. A-Z theo family, variant
     def sort_key(gid: str):
+        grp = groups[gid]
         meta = group_meta[gid]
+        # Combo indicator: 0 for single-page, 1 for multi-page
+        is_combo_group = 1 if len(grp) > 1 else 0
         return (
-            meta["is_mixed"],
-            -family_counts[meta["fam_key"]],
-            meta["fam_key"],
+            -family_counts[meta["fam_key"]],  # family phổ biến nhất lên đầu
+            meta["fam_key"],                   # A-Z theo family
+            is_combo_group,                    # trong family: single trước, combo sau
             -variant_counts[(meta["fam_key"], meta["var_key"])],
             meta["var_key"],
         )
 
     sorted_gids = sorted(groups.keys(), key=sort_key)
 
-    # Partition singles vs combos (combos = multi-page OR mixed)
-    singles: List[Tuple[List[int], bool]] = []
-    combos: List[Tuple[List[int], bool]] = []
+    # Build ordered groups with combo flag
+    ordered_groups: List[Tuple[List[int], bool]] = []
     for gid in sorted_gids:
         grp = groups[gid]
-        meta = group_meta[gid]
-        is_combo = (len(grp) > 1) or bool(meta["is_mixed"])  # treat multi-page or mixed as combo
-        if is_combo:
-            combos.append((list(grp), True))
-        else:
-            singles.append((list(grp), False))
-
-    ordered_groups: List[Tuple[List[int], bool]] = singles + combos  # push combos to bottom globally
+        is_combo = (len(grp) > 1)  # combo = multi-page order
+        ordered_groups.append((list(grp), is_combo))
 
     sorted_page_indices: List[int] = []
     for grp, _is_combo in ordered_groups:
@@ -229,85 +249,81 @@ def impose_cut_and_stack(order_indices: List[int], n_per_sheet: int, cut_plan: L
 # ------------- Imposition with COMBO column locking -------------
 def impose_cut_and_stack_combo_locked(sorted_groups: List[Tuple[List[int], bool]], n_per_sheet: int, cut_plan: List[int], tail_mode: str = "loose") -> List[Optional[int]]:
     """
-    Column-locking pack:
-    - Each batch uses k sheets -> k rows per column, N columns.
-    - Place entire group (multi-page order) into a single column p if it fits (size <= remaining rows of that column).
-      If it doesn't fit any column in the current batch, flush current batch and place the group in the next batch.
-    - Singles can fill remaining cells, but never split a group across columns or batches.
-
-    Output is the final printing order array (with None for pads if tail_mode='pad').
+    Đảm bảo mỗi combo nằm trong cùng một cột (stack) để khi cắt và xếp chồng, 
+    các trang của combo cách nhau đúng N vị trí trong thứ tự in.
+    
+    Cách thức: đặt mỗi group trọn vẹn vào một cột. Nếu group không vừa cột hiện tại,
+    chuyển sang cột kế tiếp. Nếu không cột nào trong batch chứa nổi, chuyển sang batch sau.
+    Không bao giờ chia group giữa các cột.
+    
+    Nâng cao: Cho phép nhiều groups nằm cùng một cột nếu còn chỗ (để tối ưu không gian).
     """
+    if not cut_plan:
+        cut_plan = [20]  # fallback
+    
     out: List[Optional[int]] = []
-    gpos = 0  # index in sorted_groups (each entry: (pages, is_combo))
+    gpos = 0
 
+    def build_batch_I(cols: List[List[Optional[int]]], k_rows: int) -> List[Optional[int]]:
+        I: List[Optional[int]] = [None] * (n_per_sheet * k_rows)
+        for p_idx in range(n_per_sheet):
+            for s in range(k_rows):
+                val = cols[p_idx][s]
+                dst_idx = s * n_per_sheet + p_idx
+                I[dst_idx] = val
+        return I
+
+    def fill_one_batch(k_rows: int):
+        nonlocal gpos
+        cols: List[List[Optional[int]]] = [[None for _ in range(k_rows)] for _ in range(n_per_sheet)]
+        filled = [0] * n_per_sheet
+        col_idx = 0  # current column being filled
+
+        while col_idx < n_per_sheet and gpos < len(sorted_groups):
+            grp_pages, _is_combo = sorted_groups[gpos]
+            gsize = len(grp_pages)
+            
+            available_rows = k_rows - filled[col_idx]
+            
+            if gsize <= available_rows:
+                # Place entire group in current column
+                start_row = filled[col_idx]
+                for off, page_idx in enumerate(grp_pages):
+                    cols[col_idx][start_row + off] = page_idx
+                filled[col_idx] += gsize
+                if gsize > 1:
+                    print(f"[DEBUG] Combo {grp_pages} placed in col {col_idx}, rows {start_row}-{start_row+gsize-1}")
+                gpos += 1
+                # Nếu cột đầy, chuyển sang cột kế; nếu chưa đầy, tiếp tục fill cột này
+                if filled[col_idx] >= k_rows:
+                    col_idx += 1
+            else:
+                # Group không vừa cột hiện tại, chuyển sang cột kế tiếp
+                col_idx += 1
+                # Nếu hết cột trong batch này, dừng lại
+                if col_idx >= n_per_sheet:
+                    break
+
+        return build_batch_I(cols, k_rows)
+
+    # 1) Process all batches according to cut_plan
     for k in cut_plan:
-        # Batch matrix: columns 0..N-1, rows 0..k-1
-        cols: List[List[Optional[int]]] = [[None for _ in range(k)] for _ in range(n_per_sheet)]
-        filled = [0] * n_per_sheet  # rows used per column
+        batch_result = fill_one_batch(k)
+        out.extend(batch_result)
 
-        # Fill current batch with as many groups as possible; place singles first then combos
-        # We won't mutate global order except partitioning per batch to keep combos after singles.
-        # Collect a window of groups that potentially fit into this batch until capacity roughly met.
-        start_pos = gpos
-        window: List[Tuple[List[int], bool]] = []
-        cap_cells = n_per_sheet * k
-        used_cells = 0
-        while start_pos < len(sorted_groups) and used_cells < cap_cells:
-            grp, is_combo = sorted_groups[start_pos]
-            sz = len(grp)
-            window.append((grp, is_combo))
-            used_cells += sz
-            start_pos += 1
-        # Partition window: singles first, then combos
-        window_singles = [(grp, is_combo) for (grp, is_combo) in window if not is_combo]
-        window_combos  = [(grp, is_combo) for (grp, is_combo) in window if is_combo]
-        window_ordered = window_singles + window_combos
-
-        placed = 0
-        for grp, is_combo in window_ordered:
-            gsize = len(grp)
-            # try find a column that can fit entire group
-            best_p = -1
-            best_room = -1
-            for p in range(n_per_sheet):
-                room = k - filled[p]
-                if gsize <= room and room > best_room:
-                    best_room = room
-                    best_p = p
-            if best_p == -1:
-                # stop filling this batch; carry remaining to next batch
-                break
-            # place grp into column best_p, from row filled[best_p]
-            start_row = filled[best_p]
-            for off, page_idx in enumerate(grp):
-                cols[best_p][start_row + off] = page_idx
-            filled[best_p] += gsize
-            gpos += 1
-            placed += gsize
-            if all(f == k for f in filled):
-                break
-
-        # Build I (printing order) for this batch by mapping T[p*k + s] -> I[s*N + p]
-        # We can directly compute I from cols
-        batch_I: List[Optional[int]] = [None] * (n_per_sheet * k)
-        for p in range(n_per_sheet):
-            for s in range(k):
-                val = cols[p][s]
-                if val is None and tail_mode != 'pad':
-                    continue
-                dst_idx = s * n_per_sheet + p
-                batch_I[dst_idx] = val
-        # If tail_mode is loose, trim trailing None
-        if tail_mode != 'pad':
-            # remove None entries (keep order)
-            batch_I = [x for x in batch_I if x is not None]
-        out.extend(batch_I)
-
-    # Remaining groups after last cut plan entry: append as-is (no imposition)
+    # 2) Continue with remaining groups using last k or default
+    last_k = cut_plan[-1] if cut_plan else 20
     while gpos < len(sorted_groups):
-        out.extend(sorted_groups[gpos])
-        gpos += 1
-
+        batch_result = fill_one_batch(last_k)
+        out.extend(batch_result)
+        # Safety check to avoid infinite loop
+        if not any(x is not None for x in batch_result):
+            break
+    
+    # In loose mode, trim ONLY trailing None at the very end
+    if tail_mode != 'pad':
+        while len(out) and out[-1] is None:
+            out.pop()
     return out
 
 # ------------- Write PDF from indices -------------
@@ -335,8 +351,11 @@ def sort_pdf_v3_with_imposition(pdf_path: str, platform: str, out_path: str,
 
     if impose_n_per_sheet and cut_plan:
         # Use combo-locking imposition to keep multi-page groups in the same stack
+        print(f"[DEBUG] Using impose_cut_and_stack_combo_locked: N={impose_n_per_sheet}, plan={cut_plan}, groups={len(sorted_groups)}")
         final_indices = impose_cut_and_stack_combo_locked(sorted_groups, impose_n_per_sheet, cut_plan, tail_mode)
+        print(f"[DEBUG] Result has {len(final_indices)} pages, first 20: {final_indices[:20]}")
     else:
+        print(f"[DEBUG] No imposition: impose_n_per_sheet={impose_n_per_sheet}, cut_plan={cut_plan}")
         final_indices = list(sorted_indices)
 
     return write_pdf_by_indices(reader, final_indices, out_path)
